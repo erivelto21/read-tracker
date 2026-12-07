@@ -196,6 +196,9 @@ load_secrets() {
 
   [[ -n "${NGINX_USER:-}" ]] || fail "NGINX_USER (or NGIX_USER) is missing from ${SECRET_FILE}"
   [[ -n "${NGINX_PASSWORD:-}" ]] || fail "NGINX_PASSWORD (or NGIX_PASSWORD) is missing from ${SECRET_FILE}"
+
+  [[ -n "${DISCORD_WEBHOOK_URL:-}" ]] || fail "DISCORD_WEBHOOK_URL is missing from ${SECRET_FILE}"
+  [[ -n "${DISCORD_USER_ID:-}" ]] || fail "DISCORD_USER_ID is missing from ${SECRET_FILE}"
 }
 
 # nginx:1.27-alpine runs on musl, whose crypt(3) does NOT implement bcrypt ($2y$).
@@ -235,8 +238,10 @@ build_bundle() {
 
   [[ -n "${API_TAG:-}" ]] || fail "API_TAG is not set. Export the short commit SHA before deploying."
   [[ -n "${FRONT_TAG:-}" ]] || fail "FRONT_TAG is not set. Export the short commit SHA before deploying."
+  [[ -n "${CRAWLER_TAG:-}" ]] || fail "CRAWLER_TAG is not set. Export the short commit SHA before deploying."
   [[ "$API_TAG" != "latest" ]] || fail "API_TAG must not be 'latest'."
   [[ "$FRONT_TAG" != "latest" ]] || fail "FRONT_TAG must not be 'latest'."
+  [[ "$CRAWLER_TAG" != "latest" ]] || fail "CRAWLER_TAG must not be 'latest'."
 
   local mongo_uri="mongodb://readtracker:${MONGO_PASSWORD}@mongodb:27017/${db_name}?authSource=admin"
 
@@ -246,6 +251,9 @@ REGISTRY=${registry}
 REGISTRY_NAMESPACE=${registry_namespace}
 API_TAG=${API_TAG}
 FRONT_TAG=${FRONT_TAG}
+CRAWLER_TAG=${CRAWLER_TAG}
+DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+DISCORD_USER_ID=${DISCORD_USER_ID}
 DB_NAME=${db_name}
 API_PORT=${api_port}
 MONGO_ROOT_USER=${mongo_root_user}
@@ -272,6 +280,14 @@ EOF
       -e "s|__MONGO_DB__|${db_name}|g" \
     "${COMPOSE_DIR}/mongo-init.js.tpl" > "${bundle_dir}/mongo-init.js"
   chmod 600 "${bundle_dir}/mongo-init.js"
+
+  # The crawler's systemd service carries the remote compose directory, which is
+  # only known here, so it is rendered from the template the same way. The timer
+  # needs no substitution and is copied as is.
+  sed -e "s|__COMPOSE_DIR__|${REMOTE_COMPOSE_DIR}|g" \
+      -e "s|__DEPLOY_USER__|${SSH_USER}|g" \
+    "${COMPOSE_DIR}/nightcrawler.service" > "${bundle_dir}/nightcrawler.service"
+  cp "${COMPOSE_DIR}/nightcrawler.timer" "${bundle_dir}/nightcrawler.timer"
 }
 
 # ── Ship and start ────────────────────────────────────────────────────────────
@@ -317,6 +333,30 @@ transfer_bundle() {
 
   ssh_run "sudo install -o 101 -g 101 -m 640 $(printf '%q' "${REMOTE_COMPOSE_DIR}/nginx/.htpasswd.staged") ${htpasswd_file} && rm -f $(printf '%q' "${REMOTE_COMPOSE_DIR}/nginx/.htpasswd.staged")" \
     || fail "Could not install .htpasswd for the nginx user. nginx will return 500 on every authenticated request."
+}
+
+# Installs the crawler's systemd units and starts the timer. Re-running the
+# deploy is idempotent: install replaces the files, daemon-reload picks them up,
+# and `enable --now` leaves an already-active timer running.
+install_crawler_schedule() {
+  local bundle_dir="${WORK_DIR}/bundle"
+
+  log "Installing the nightcrawler schedule..."
+
+  scp_run "${bundle_dir}/nightcrawler.service" "$(ssh_target):${REMOTE_COMPOSE_DIR}/nightcrawler.service.staged"
+  scp_run "${bundle_dir}/nightcrawler.timer" "$(ssh_target):${REMOTE_COMPOSE_DIR}/nightcrawler.timer.staged"
+
+  ssh_run "sudo install -o root -g root -m 644 $(printf '%q' "${REMOTE_COMPOSE_DIR}/nightcrawler.service.staged") /etc/systemd/system/nightcrawler.service && rm -f $(printf '%q' "${REMOTE_COMPOSE_DIR}/nightcrawler.service.staged")" \
+    || fail "Could not install nightcrawler.service."
+
+  ssh_run "sudo install -o root -g root -m 644 $(printf '%q' "${REMOTE_COMPOSE_DIR}/nightcrawler.timer.staged") /etc/systemd/system/nightcrawler.timer && rm -f $(printf '%q' "${REMOTE_COMPOSE_DIR}/nightcrawler.timer.staged")" \
+    || fail "Could not install nightcrawler.timer."
+
+  ssh_run "sudo systemctl daemon-reload && sudo systemctl enable --now nightcrawler.timer" \
+    || fail "Could not enable nightcrawler.timer."
+
+  ssh_run "systemctl is-active nightcrawler.timer" >/dev/null \
+    || fail "nightcrawler.timer is installed but not active; inspect: ssh $(ssh_target) \"systemctl status nightcrawler.timer\""
 }
 
 registry_login() {
@@ -403,6 +443,7 @@ main() {
   transfer_bundle
   registry_login
   start_workload
+  install_crawler_schedule
   verify_entrypoint
 
   log "Deployment complete. The workload is running at http://$(resolve_ssh_host)/"
