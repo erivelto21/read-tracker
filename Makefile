@@ -30,7 +30,7 @@ KUBE_CONTEXT        = kube-user@my-cluster
         tf-k8s-apply tf-k8s-destroy \
         tf-apply tf-destroy \
         tf-app-vm-apply tf-app-vm-destroy app-vm-deploy app-vm-mongo-restore \
-        push-api-sha push-front-sha \
+        push-api-sha push-front-sha push-crawler-sha \
         use-context
 
 # ── Publish all ────────────────────────────────────────────────────────────────
@@ -159,7 +159,21 @@ tf-app-vm-destroy:
 	terraform -chdir=$(APP_VM_TERRAFORM_DIR) destroy
 
 ## app-vm-deploy: deliver SOPS secrets over SSH and start the production workload
+## Requires API_TAG, FRONT_TAG and CRAWLER_TAG exported (see README).
 app-vm-deploy:
+	@missing=""; \
+	[ -n "$(API_TAG)" ] || missing="$$missing API_TAG"; \
+	[ -n "$(FRONT_TAG)" ] || missing="$$missing FRONT_TAG"; \
+	[ -n "$(CRAWLER_TAG)" ] || missing="$$missing CRAWLER_TAG"; \
+	if [ -n "$$missing" ]; then \
+	  printf 'ERROR: missing required image tags:%s\n\n' "$$missing" >&2; \
+	  printf 'Export the short commit SHA of the revision you built, e.g.:\n\n' >&2; \
+	  printf '  export API_TAG=$(SHA)\n' >&2; \
+	  printf '  export FRONT_TAG=$(SHA)\n' >&2; \
+	  printf '  export CRAWLER_TAG=$(SHA)\n\n' >&2; \
+	  printf 'Build and push the images first: make push-api-sha push-front-sha push-crawler-sha\n' >&2; \
+	  exit 1; \
+	fi
 	./scripts/app-vm-deploy.sh
 
 ## app-vm-mongo-restore: restore a MongoDB dump into the VM's MongoDB container
@@ -177,6 +191,12 @@ push-front-sha: build-front registry-login
 	docker tag $(FRONT_IMAGE) $(REGISTRY)/$(NAMESPACE)/read-tracker-front:$(SHA)
 	docker push $(REGISTRY)/$(NAMESPACE)/read-tracker-front:$(SHA)
 	@echo "Pushed $(REGISTRY)/$(NAMESPACE)/read-tracker-front:$(SHA) — set FRONT_TAG=$(SHA)"
+
+## push-crawler-sha: build and push the crawler image tagged with the short commit SHA
+push-crawler-sha: build-crawler registry-login
+	docker tag $(CRAWLER_IMAGE) $(REGISTRY)/$(NAMESPACE)/read-tracker-crawler:$(SHA)
+	docker push $(REGISTRY)/$(NAMESPACE)/read-tracker-crawler:$(SHA)
+	@echo "Pushed $(REGISTRY)/$(NAMESPACE)/read-tracker-crawler:$(SHA) — set CRAWLER_TAG=$(SHA)"
 
 # ── Deprecated (raw kubectl manifests) ────────────────────────────────────────
 # DEPRECATED: use deploy-cluster / helm-down instead

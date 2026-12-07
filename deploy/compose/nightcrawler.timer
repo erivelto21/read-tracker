@@ -1,0 +1,15 @@
+# Daily schedule for nightcrawler.service.
+#
+# Persistent=true catches up a run missed while the VM was down: systemd fires
+# the unit once on the next boot if the scheduled time passed while it was off.
+# That replaces the explicit catch-up guard a cron-based schedule would need.
+
+[Unit]
+Description=Daily nightcrawler crawl
+
+[Timer]
+OnCalendar=*-*-* 18:00:00 America/Sao_Paulo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

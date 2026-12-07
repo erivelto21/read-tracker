@@ -48,7 +48,7 @@ read-tracker/
 │   │   ├── Dockerfile.crawler
 │   │   └── Dockerfile.front
 │   ├── helm/          # Helm chart(s)
-│   ├── compose/       # Single-VM production deployment (Docker Compose)
+│   ├── compose/       # Single-VM production deployment (Docker Compose + systemd units)
 │   ├── old-k8s/       # Legacy kubectl manifests (deprecated)
 │   └── terraform/     # Terraform stacks for MGC infrastructure
 │       ├── app-vm/       # Single application VM (production)
@@ -121,17 +121,19 @@ git submodule update --init --recursive
 | `make app-vm-mongo-restore` | Restore a MongoDB dump into the VM's MongoDB container |
 | `make push-api-sha` | Build and push the API image tagged with the short commit SHA |
 | `make push-front-sha` | Build and push the front image tagged with the short commit SHA |
+| `make push-crawler-sha` | Build and push the crawler image tagged with the short commit SHA |
 
 ## Single-VM Production Deployment
 
-Production runs the front, API, and MongoDB workloads on a single Magalu Cloud VM
-using Docker Compose, instead of the managed Kubernetes cluster. This path is
-**additive**: the Helm charts, `deploy/terraform/k8s-cluster/`, and
+Production runs the front, API, MongoDB, and nightcrawler workloads on a single
+Magalu Cloud VM using Docker Compose, instead of the managed Kubernetes cluster.
+This path is **additive**: the Helm charts, `deploy/terraform/k8s-cluster/`, and
 `deploy/terraform/mongodbvm/` remain valid and unmodified, so the migration is
 reversible until the cluster is switched off.
 
 Only the frontend nginx publishes a port. The API and MongoDB are reachable only
-over the internal Compose network.
+over the internal Compose network. The nightcrawler is a one-shot job started by
+a systemd timer, not a long-running service.
 
 ### Prerequisites
 
@@ -148,18 +150,88 @@ make tf-app-vm-apply
 # 2. Build and push images tagged with the current commit SHA
 make push-api-sha
 make push-front-sha
+make push-crawler-sha
 
-# 3. Create and encrypt the secret file, then deploy
+# 3. Create and encrypt the secret file
 cp deploy/compose/.env.secret.example.yaml deploy/compose/.env.secret.yaml
 sops deploy/compose/.env.secret.yaml
 
+# 4. Export the image tags, then deploy
 export API_TAG=$(git rev-parse --short HEAD)
 export FRONT_TAG=$(git rev-parse --short HEAD)
+export CRAWLER_TAG=$(git rev-parse --short HEAD)
 make app-vm-deploy
 ```
 
-Image tags are always an explicit commit SHA — never `latest` — so an image pull
-cannot silently change what production runs.
+#### Why the image tags must be exported
+
+`make app-vm-deploy` reads `API_TAG`, `FRONT_TAG` and `CRAWLER_TAG` **from the
+environment**, not from a file. This is deliberate:
+
+- **The tag must match what you just built.** `make push-*-sha` tags the images
+  with `git rev-parse --short HEAD`. Exporting the same expression guarantees the
+  deployed tag is the one that was published. A value baked into a file would
+  drift the first time someone forgot to edit it.
+- **`latest` is rejected.** A floating tag lets a `docker pull` change what
+  production runs without a commit. Both the Makefile and the deploy script fail
+  on an empty or `latest` tag.
+- **It is the only thing that changes between deploys.** Registry, database name
+  and port are stable; the tags are not, so they are made explicit at the command
+  line.
+
+The Makefile fails before touching the VM when any of the three is missing:
+
+```
+$ make app-vm-deploy
+ERROR: missing required image tags: API_TAG FRONT_TAG CRAWLER_TAG
+```
+
+> `deploy/compose/.env.example` lists the three tag keys for documentation only.
+> The script does not read that file — only `DB_NAME`, `API_PORT`, `REGISTRY`,
+> `REGISTRY_NAMESPACE` and `MONGO_ROOT_USER` fall back to it. Tags always come
+> from the environment.
+
+The secret file must carry the Discord credentials (`DISCORD_WEBHOOK_URL` and
+`DISCORD_USER_ID`) in addition to the MongoDB and registry values; the deploy
+fails fast if either is missing.
+
+### Nightcrawler schedule
+
+The crawler is a one-shot job. `scripts/app-vm-deploy.sh` installs
+`deploy/compose/nightcrawler.service` and `nightcrawler.timer` into
+`/etc/systemd/system/` and enables the timer, which runs the crawl daily at
+18:00 `America/Sao_Paulo`. `Persistent=true` runs a missed crawl once on the next
+boot instead of skipping the window.
+
+The Compose service sits behind the `crawler` profile, so `up -d` leaves it alone;
+the timer starts it with `docker compose run --rm crawler`.
+
+```bash
+# inspect the schedule and the last runs
+systemctl list-timers nightcrawler.timer
+journalctl -u nightcrawler.service -n 50
+
+# run one crawl on demand
+sudo systemctl start nightcrawler.service
+```
+
+Run a crawl on demand and read its output without opening an interactive shell:
+
+```bash
+ssh ubuntu@<vm-ip> 'sudo systemctl start nightcrawler.service'
+ssh ubuntu@<vm-ip> 'journalctl -u nightcrawler.service -n 50 -o cat'
+```
+
+A run that finds nothing to crawl logs `crawlable titles found` with `count=0`
+and exits successfully — an empty `titles` collection is not an error. To check
+whether there is anything to crawl:
+
+```bash
+ssh ubuntu@<vm-ip> "cd /srv/read-tracker/compose && \
+  docker compose -f docker-compose.prod.yml exec -T mongodb \
+  mongosh --quiet -u root -p \"\$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin \
+  --eval 'print(db.getSiblingDB(\"read_tracker\").titles.countDocuments({}))'"
+```
 
 ### Restore MongoDB data
 

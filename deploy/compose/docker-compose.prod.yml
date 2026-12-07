@@ -3,6 +3,10 @@
 # Only the frontend nginx publishes a port. The API and MongoDB live on the
 # internal network and are unreachable from outside the VM.
 #
+# The crawler is a one-shot job, not a long-running service: it sits behind the
+# `crawler` profile so `up -d` leaves it alone, and is started on a schedule by
+# the nightcrawler systemd timer via `docker compose run`.
+#
 # Configuration and secrets come from the environment file rendered by
 # scripts/app-vm-deploy.sh — this file carries no secret values.
 
@@ -36,6 +40,24 @@ services:
     networks:
       - internal
     mem_limit: 512m
+
+  # One-shot crawl, started by the nightcrawler systemd timer rather than by
+  # `up`. No restart policy and no published port: it runs, reports, and exits.
+  crawler:
+    image: ${REGISTRY}/${REGISTRY_NAMESPACE}/read-tracker-crawler:${CRAWLER_TAG}
+    restart: "no"
+    profiles:
+      - crawler
+    environment:
+      MONGO_URI: ${MONGO_URI}
+      DB_NAME: ${DB_NAME}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
+      DISCORD_USER_ID: ${DISCORD_USER_ID}
+    depends_on:
+      - mongodb
+    networks:
+      - internal
+    mem_limit: 256m
 
   mongodb:
     image: mongo:8.0
